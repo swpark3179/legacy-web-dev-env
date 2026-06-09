@@ -4,7 +4,11 @@ import path from 'path';
 import * as fs from 'fs-extra';
 import { spawn, execFile, execFileSync, type ChildProcess } from 'child_process';
 import { promisify } from 'util';
+import { StringDecoder } from 'string_decoder';
 const execFileAsync = promisify(execFile);
+
+// 기동 완료 로그를 감지하지 못할 경우를 대비한 워치독 타임아웃 (ms)
+const STARTUP_WATCHDOG_MS = 180000;
 
 // Tomcat 제어 서비스
 export class TomcatService {
@@ -13,6 +17,7 @@ export class TomcatService {
     private _settings: Settings;
     private _tomcatState: TomcatState;
     private _tomcatProcess?: ChildProcess;
+    private _startupWatchdog?: NodeJS.Timeout;
     private _extensionPath: vscode.Uri;
     private _isDeveloperMode: boolean = false;
     private _onProcessClose?: () => void;
@@ -198,43 +203,108 @@ export class TomcatService {
             env,
         });
         const startTime = new Date();
-        const logStreamData = (data: Buffer) => {
-            data.toString('utf8').split(/\r?\n/).forEach((line) => {
-                if (line.trim()) {
-                    this._log.appendLine(line);
-                    if (line.includes('서버가') && line.includes('밀리초 내에 시작되었습니다')) {
-                        const endTime = new Date();
-                        const elapsedSec = Math.floor((endTime.getTime() - startTime.getTime()) / 1000);
-                        const h = Math.floor(elapsedSec / 3600);
-                        const m = Math.floor((elapsedSec % 3600) / 60);
-                        const s = elapsedSec % 60;
-                        const parts: string[] = [];
-                        if (h > 0) parts.push(`${h}시간`);
-                        if (m > 0) parts.push(`${m}분`);
-                        parts.push(`${s}초`);
-                        const elapsedStr = `${elapsedSec}초${(h > 0 || m > 0) ? ' (' + parts.join(' ') + ')' : ''}`;
-                        this._log.appendLine('');
-                        this._log.appendLine('============================================================');
-                        this._log.appendLine(`*** Tomcat 기동 완료 (${(_debugMode) ? '디버그' : '일반'} 모드) ***`);
-                        this._log.appendLine(_enableHotswap ? 'Hotswap 활성' : 'Hotswap 비활성');
-                        this._log.appendLine(`Tomcat 기동 시간: ${endTime.toLocaleTimeString()} - 소요: ${elapsedStr}`);
-                        this._log.appendLine(`URL : http://localhost:${this._tomcatState.port}/${this._tomcatState.contextRoot}`);
-                        this._log.appendLine('============================================================');
-                        if (_debugMode) this._attachJavaDebugger();
-                        if (onStartupComplete) onStartupComplete();
-                    }
-                }
-            });
+
+        // 기동 완료 처리는 한 번만 수행 (완료 로그 감지 / 워치독 타임아웃 중 먼저 발생한 것)
+        let startupResolved = false;
+        const resolveStartup = () => {
+            if (startupResolved) return;
+            startupResolved = true;
+            if (this._startupWatchdog) {
+                clearTimeout(this._startupWatchdog);
+                this._startupWatchdog = undefined;
+            }
+            if (_debugMode) this._attachJavaDebugger();
+            if (onStartupComplete) onStartupComplete();
         };
-        this._tomcatProcess.stdout?.on('data', logStreamData);
-        this._tomcatProcess.stderr?.on('data', logStreamData);
+
+        const handleStartupCompleteLog = () => {
+            const endTime = new Date();
+            const elapsedSec = Math.floor((endTime.getTime() - startTime.getTime()) / 1000);
+            const h = Math.floor(elapsedSec / 3600);
+            const m = Math.floor((elapsedSec % 3600) / 60);
+            const s = elapsedSec % 60;
+            const parts: string[] = [];
+            if (h > 0) parts.push(`${h}시간`);
+            if (m > 0) parts.push(`${m}분`);
+            parts.push(`${s}초`);
+            const elapsedStr = `${elapsedSec}초${(h > 0 || m > 0) ? ' (' + parts.join(' ') + ')' : ''}`;
+            this._log.appendLine('');
+            this._log.appendLine('============================================================');
+            this._log.appendLine(`*** Tomcat 기동 완료 (${(_debugMode) ? '디버그' : '일반'} 모드) ***`);
+            this._log.appendLine(_enableHotswap ? 'Hotswap 활성' : 'Hotswap 비활성');
+            this._log.appendLine(`Tomcat 기동 시간: ${endTime.toLocaleTimeString()} - 소요: ${elapsedStr}`);
+            this._log.appendLine(`URL : http://localhost:${this._tomcatState.port}/${this._tomcatState.contextRoot}`);
+            this._log.appendLine('============================================================');
+            resolveStartup();
+        };
+
+        // 워치독: 완료 로그를 감지하지 못해도 일정 시간 후 포트 상태로 기동 여부를 판정하여 '기동중'에서 벗어남
+        this._startupWatchdog = setTimeout(async () => {
+            if (startupResolved || !this._tomcatProcess) return;
+            const listening = await this.areTomcatPortsInUse();
+            if (listening) {
+                this._log.appendLine('[Tomcat] 기동 완료 로그를 감지하지 못했으나 포트가 LISTENING 상태입니다. 기동 완료로 간주합니다.');
+            } else {
+                this._log.appendLine('[Tomcat] 기동 완료를 감지하지 못했습니다(타임아웃). 기동이 지연되었거나 실패했을 수 있으니 로그를 확인하세요.');
+            }
+            resolveStartup();
+        }, STARTUP_WATCHDOG_MS);
+
+        // 스트림 청크가 멀티바이트 문자/줄 경계에서 잘려 한글 완료 로그 매칭이 깨지는 것을 방지하기 위해
+        // StringDecoder + 줄 버퍼로 완전한 줄 단위로만 처리한다.
+        const makeLineProcessor = () => {
+            const decoder = new StringDecoder('utf8');
+            let buffer = '';
+            const processLine = (line: string) => {
+                if (!line.trim()) return;
+                this._log.appendLine(line);
+                if (!startupResolved && this._isStartupCompleteLine(line)) {
+                    handleStartupCompleteLog();
+                }
+            };
+            return {
+                onData: (data: Buffer) => {
+                    buffer += decoder.write(data);
+                    const lines = buffer.split(/\r?\n/);
+                    buffer = lines.pop() ?? '';
+                    for (const line of lines) processLine(line);
+                },
+                flush: () => {
+                    buffer += decoder.end();
+                    if (buffer) {
+                        processLine(buffer);
+                        buffer = '';
+                    }
+                },
+            };
+        };
+        const stdoutProc = makeLineProcessor();
+        const stderrProc = makeLineProcessor();
+        this._tomcatProcess.stdout?.on('data', stdoutProc.onData);
+        this._tomcatProcess.stderr?.on('data', stderrProc.onData);
         this._tomcatProcess.on('close', (code) => {
+            stdoutProc.flush();
+            stderrProc.flush();
+            if (this._startupWatchdog) {
+                clearTimeout(this._startupWatchdog);
+                this._startupWatchdog = undefined;
+            }
             this._tomcatProcess = undefined;
             this._tomcatState.running = false;
             this._tomcatState.debugMode = false;
             this._log.appendLine(`[Tomcat] 프로세스 종료 (코드: ${code})`);
             this._onProcessClose?.();
         });
+    }
+
+    /**
+     * Tomcat 기동 완료 로그 여부 판정.
+     * - 영어 로케일: "Server startup in [N] milliseconds"
+     * - 한글 로케일: "... 밀리초 ... 시작/기동 ..." (Tomcat 버전별 어순/문구 차이 흡수)
+     */
+    private _isStartupCompleteLine(line: string): boolean {
+        if (/Server startup in\b/i.test(line)) return true;
+        return /밀리초/.test(line) && /(시작|기동)/.test(line);
     }
 
     private get_java_opts(_debugMode: boolean, _enableHotswap: boolean): string {
