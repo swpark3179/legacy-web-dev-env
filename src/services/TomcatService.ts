@@ -263,7 +263,7 @@ export class TomcatService {
     // Tomcat 시작
     async startTomcat(_enableHotswap: boolean, onStartupComplete?: () => void, deployServiceFiles?: () => void | Promise<boolean>): Promise<void> {
         try {
-            this.runTomcat(false, _enableHotswap, onStartupComplete, deployServiceFiles);
+            await this.runTomcat(false, _enableHotswap, onStartupComplete, deployServiceFiles);
         } catch (error) {
             this._tomcatState.running = false;
             this._tomcatState.debugMode = false;
@@ -276,7 +276,7 @@ export class TomcatService {
     // Tomcat 디버그 모드 시작
     async debugTomcat(_enableHotswap: boolean, onStartupComplete?: () => void, deployServiceFiles?: () => void | Promise<boolean>): Promise<void> {
         try {
-            this.runTomcat(true, _enableHotswap, onStartupComplete, deployServiceFiles);
+            await this.runTomcat(true, _enableHotswap, onStartupComplete, deployServiceFiles);
         } catch (error) {
             this._tomcatState.running = false;
             this._tomcatState.debugMode = false;

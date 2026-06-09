@@ -47,7 +47,9 @@ export class TomcatInitService {
             // tomcat 기동에 필수적인 파일 생성
             this.createServerXml();
             this.createContextXml();
-            Promise.all([
+            // 기동에 필수적인 conf 파일 복사 (반드시 완료를 대기해야 함:
+            // await 누락 시 일부 환경에서 파일 복사 전에 기동되어 오류 발생)
+            await Promise.all([
                 cpy(path.join(this._settings.tomcatPath, 'conf', 'web.xml'), path.join(this._tomcatPath, 'conf')),
                 cpy(path.join(this._settings.tomcatPath, 'conf', 'logging.properties'), path.join(this._tomcatPath, 'conf')),
                 cpy(path.join(this._settings.tomcatPath, 'conf', 'catalina.properties'), path.join(this._tomcatPath, 'conf')),
@@ -73,7 +75,7 @@ export class TomcatInitService {
                 await fs.emptyDir(targetPath);
                 return;
             } catch (error: any) {
-                if (attempt > maxRetries) throw error;
+                if (attempt >= maxRetries) throw error;
                 if (error.code === 'EBUSY' || error.code === 'EPERM') {
                     this._log.appendLine(`[EBUSY 감지] 파일이 사용 중입니다. 2초 뒤 재시도합니다... (${attempt}/${maxRetries})`);
                     await wait(2000);
